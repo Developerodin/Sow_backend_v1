@@ -139,7 +139,34 @@ const b2bUserSchema = mongoose.Schema(
   imageKey:{
     type:String,
     required:false
-  }
+  },
+  membership: {
+    status: {
+      type: String,
+      enum: ['trial', 'active', 'expired', 'cancelled'],
+      default: 'trial',
+    },
+    trialStartsAt: { type: Date },
+    trialEndsAt: { type: Date },
+    currentPeriodStart: { type: Date },
+    currentPeriodEnd: { type: Date },
+    planId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Plan',
+      required: false,
+    },
+    razorpayCustomerId: { type: String, required: false },
+    lastKycReminderAt: { type: Date, required: false },
+  },
+  previousRegisterAs: {
+    type: String,
+    enum: ['Retailer', 'Wholesaler', 'Mediator', 'Factory'],
+    required: false,
+  },
+  roleChangedAt: {
+    type: Date,
+    required: false,
+  },
 
   },
   {

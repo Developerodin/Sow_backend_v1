@@ -3,7 +3,10 @@ import MandiCategoryPrice from '../models/MandiRates.model.js';
 import Mandi from '../models/Mandi.model.js';
 import SubCategory from '../models/subCategory.modal.js';
 import Notification from '../models/b2bNotification.js';
-import { notifyMandiRatesUpdated } from './pushNotifications.controller.js';
+import {
+  notifyMandiRatesUpdated,
+  notifyMandiRatesUpdatedForMandis,
+} from './pushNotifications.controller.js';
 import logger from '../config/logger.js';
 import {
   computeAtFromLine,
@@ -15,6 +18,20 @@ import {
   normalizeCategory,
   normalizeSubCategory,
 } from '../services/mandiPricePoint.service.js';
+import { getOrCreateAppConfig } from '../services/appConfig.service.js';
+
+const notifyRatesAfterPersist = async (mandiIds = []) => {
+  try {
+    const config = await getOrCreateAppConfig();
+    if (config.targetedRatePush && mandiIds.length > 0) {
+      await notifyMandiRatesUpdatedForMandis(mandiIds);
+    } else {
+      await notifyMandiRatesUpdated();
+    }
+  } catch (notifyErr) {
+    logger.error(`[mandiRates.notify] push notification error: ${notifyErr.message}`);
+  }
+};
 
 /** Two-decimal rounding for prices/deltas in API JSON (avoids float artifacts e.g. -0.699999999999993). */
 const roundPrice2 = (n) => {
@@ -63,11 +80,7 @@ const saveCategoryPrices = async (req, res) => {
 
     // Only notify when rates were actually saved (prevents notifications without rates).
     if (Array.isArray(categoryPrices) && categoryPrices.length > 0) {
-      try {
-        await notifyMandiRatesUpdated();
-      } catch (notifyErr) {
-        logger.error(`[mandiRates.save] push notification error: ${notifyErr.message}`);
-      }
+      await notifyRatesAfterPersist([String(mandi)]);
     }
   } catch (error) {
     logger.error(`[mandiRates.save] error in saveCategoryPrices: ${error.message}`);
@@ -79,33 +92,139 @@ const saveCategoryPrices = async (req, res) => {
 const updateCategoryPrice = async (req, res) => {
   try {
     const { mandiId, category, subCategory } = req.params;
-    const { newPrice, unit } = req.body;
+    const { newPrice, unit, priceDifference, documentId, priceEntryId, date, time } = req.body;
 
     // Validate unit format if provided
     if (unit && !['Kg', 'Ton'].includes(unit)) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         message: 'Invalid unit format. Unit must be either "Kg" or "Ton"',
-        invalidUnit: unit
+        invalidUnit: unit,
       });
     }
 
-    const mandiCategoryPrice = await getLatestMandiCategoryPrice(mandiId);
-    if (!mandiCategoryPrice) {
-      return res.status(404).json({ message: 'Mandi not found' });
-    }
+    let mandiCategoryPrice = null;
+    let categoryPrice = null;
 
-    const categoryPrice = mandiCategoryPrice.categoryPrices.find((cp) =>
-      categoryPriceMatches(cp, category, subCategory)
-    );
-
-    if (categoryPrice) {
-      if (newPrice !== undefined) categoryPrice.price = newPrice;
-      if (unit !== undefined) categoryPrice.unit = unit;
-      await mandiCategoryPrice.save();
-      res.status(200).json(mandiCategoryPrice);
+    // Preferred: exact subdocument identity (same as bulk delete)
+    if (documentId && priceEntryId) {
+      if (
+        !mongoose.Types.ObjectId.isValid(documentId) ||
+        !mongoose.Types.ObjectId.isValid(priceEntryId)
+      ) {
+        return res.status(400).json({ message: 'Invalid documentId or priceEntryId' });
+      }
+      mandiCategoryPrice = await MandiCategoryPrice.findById(documentId);
+      if (!mandiCategoryPrice) {
+        return res.status(404).json({ message: 'Mandi rates document not found' });
+      }
+      categoryPrice = mandiCategoryPrice.categoryPrices.id(priceEntryId);
+      if (!categoryPrice) {
+        return res.status(404).json({ message: 'Price entry not found in this document' });
+      }
     } else {
-      res.status(404).json({ message: 'Category not found' });
+      mandiCategoryPrice = await getLatestMandiCategoryPrice(mandiId);
+      if (!mandiCategoryPrice) {
+        return res.status(404).json({ message: 'Mandi not found' });
+      }
+
+      const matches = mandiCategoryPrice.categoryPrices.filter((cp) =>
+        categoryPriceMatches(cp, category, subCategory)
+      );
+
+      if (matches.length === 0) {
+        return res.status(404).json({ message: 'Category not found' });
+      }
+
+      if (date || time) {
+        const dayKey = date ? dayKeyFromDate(new Date(date)) : null;
+        const timeValue = time || null;
+        const filtered = matches.filter((cp) => {
+          const sameDay = dayKey ? dayKeyFromDate(cp.date) === dayKey : true;
+          const sameTime = timeValue != null ? (cp.time || null) === timeValue : true;
+          return sameDay && sameTime;
+        });
+        if (filtered.length === 0) {
+          return res.status(404).json({ message: 'No rate line matched date/time filters' });
+        }
+        if (filtered.length > 1) {
+          return res.status(409).json({
+            message:
+              'Multiple rate lines match. Pass documentId + priceEntryId for an exact edit.',
+            matchCount: filtered.length,
+            matches: filtered.map((cp) => ({
+              priceEntryId: cp._id,
+              documentId: mandiCategoryPrice._id,
+              price: cp.price,
+              date: cp.date,
+              time: cp.time,
+            })),
+          });
+        }
+        categoryPrice = filtered[0];
+      } else if (matches.length > 1) {
+        // Prefer latest by date/time when ambiguous without entry id
+        matches.sort((a, b) => {
+          const atA = computeAtFromLine(a, mandiCategoryPrice.updatedAt)?.getTime?.() || 0;
+          const atB = computeAtFromLine(b, mandiCategoryPrice.updatedAt)?.getTime?.() || 0;
+          return atB - atA;
+        });
+        categoryPrice = matches[0];
+      } else {
+        categoryPrice = matches[0];
+      }
     }
+
+    if (newPrice !== undefined) categoryPrice.price = newPrice;
+    if (unit !== undefined) categoryPrice.unit = unit;
+    if (priceDifference !== undefined) categoryPrice.priceDifference = priceDifference;
+
+    await mandiCategoryPrice.save();
+    await notifyRatesAfterPersist([String(mandiCategoryPrice.mandi || mandiId)]);
+
+    res.status(200).json(mandiCategoryPrice);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+/** Exact single-line edit by document + entry id (preferred admin path). */
+const updateCategoryPriceByEntryId = async (req, res) => {
+  try {
+    const { documentId, priceEntryId } = req.params;
+    const { newPrice, unit, priceDifference } = req.body;
+
+    if (
+      !mongoose.Types.ObjectId.isValid(documentId) ||
+      !mongoose.Types.ObjectId.isValid(priceEntryId)
+    ) {
+      return res.status(400).json({ message: 'Invalid documentId or priceEntryId' });
+    }
+
+    if (unit && !['Kg', 'Ton'].includes(unit)) {
+      return res.status(400).json({
+        message: 'Invalid unit format. Unit must be either "Kg" or "Ton"',
+        invalidUnit: unit,
+      });
+    }
+
+    const mandiCategoryPrice = await MandiCategoryPrice.findById(documentId);
+    if (!mandiCategoryPrice) {
+      return res.status(404).json({ message: 'Mandi rates document not found' });
+    }
+
+    const categoryPrice = mandiCategoryPrice.categoryPrices.id(priceEntryId);
+    if (!categoryPrice) {
+      return res.status(404).json({ message: 'Price entry not found in this document' });
+    }
+
+    if (newPrice !== undefined) categoryPrice.price = newPrice;
+    if (unit !== undefined) categoryPrice.unit = unit;
+    if (priceDifference !== undefined) categoryPrice.priceDifference = priceDifference;
+
+    await mandiCategoryPrice.save();
+    await notifyRatesAfterPersist([String(mandiCategoryPrice.mandi)]);
+
+    res.status(200).json(mandiCategoryPrice);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -446,11 +565,7 @@ const saveOrUpdateMandiCategoryPrices = async (req, res) => {
     }
 
     // Only notify AFTER at least one rate was successfully persisted.
-    try {
-      await notifyMandiRatesUpdated();
-    } catch (notifyErr) {
-      logger.error(`[mandiRates.upload] push notification error: ${notifyErr.message}`);
-    }
+    await notifyRatesAfterPersist(Array.from(rowsByMandi.keys()));
 
     let responseMessage = `Mandi prices saved successfully. Inserted ${insertedCount}, updated ${updatedCount} across ${mandiDocsTouched} mandi(s).`;
     if (skippedEntries.length > 0) {
@@ -1013,6 +1128,61 @@ const filterLiveSummaryBySearch = (rates, searchTerm) => {
     .filter((row) => (row.categoryPrices || []).length > 0);
 };
 
+const normalizeLocationLabel = (str) => {
+  if (str == null || str === '') return '';
+  return String(str)
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
+/** Match mandi.city or mandi.state against requested city/state (Google address vs chip names). */
+const mandiMatchesLocationQuery = (mandi, city, state) => {
+  const cityKey = normalizeLocationLabel(city);
+  const stateKey = normalizeLocationLabel(state);
+  if (!cityKey && !stateKey) return true;
+  const mandiCity = normalizeLocationLabel(mandi?.city);
+  const mandiState = normalizeLocationLabel(mandi?.state);
+  if (cityKey && (mandiCity === cityKey || mandiState === cityKey)) return true;
+  if (stateKey && (mandiState === stateKey || mandiCity === stateKey)) return true;
+  return false;
+};
+
+const scoreMandiLocationMatch = (mandi, city, state) => {
+  const cityKey = normalizeLocationLabel(city);
+  const stateKey = normalizeLocationLabel(state);
+  const mandiCity = normalizeLocationLabel(mandi?.city);
+  const mandiState = normalizeLocationLabel(mandi?.state);
+  if (cityKey && (mandiCity === cityKey || mandiState === cityKey)) return 2;
+  if (stateKey && (mandiState === stateKey || mandiCity === stateKey)) return 1;
+  return 0;
+};
+
+/**
+ * Filter live-summary rates by city/state. If nothing matches, return original
+ * rates sorted with matching mandis first (fallback, never empty from location alone).
+ */
+const applyLiveSummaryLocationFilter = (rates, city, state) => {
+  const cityKey = normalizeLocationLabel(city);
+  const stateKey = normalizeLocationLabel(state);
+  if (!cityKey && !stateKey) {
+    return { rates, locationApplied: false, locationFallback: false };
+  }
+  const matched = (rates || []).filter((row) =>
+    mandiMatchesLocationQuery(row.mandi, city, state)
+  );
+  if (matched.length > 0) {
+    return { rates: matched, locationApplied: true, locationFallback: false };
+  }
+  const fallback = [...(rates || [])].sort((a, b) => {
+    return (
+      scoreMandiLocationMatch(b.mandi, city, state) -
+      scoreMandiLocationMatch(a.mandi, city, state)
+    );
+  });
+  return { rates: fallback, locationApplied: true, locationFallback: true };
+};
+
 /** Distinct non-empty strings; first DB casing wins; sorted for stable chip lists. */
 const collectDistinctDisplayStrings = (values) => {
   const seen = new Map();
@@ -1209,8 +1379,14 @@ const enrichMandiRatesWithPriceDifferences = async (docs) => {
  */
 const getLiveSummary = async (req, res) => {
   try {
-    // Always latest 3 IST calendar days (matches app ?days=3); query param is ignored for consistency.
-    const days = LIVE_SUMMARY_WINDOW_DAYS;
+    // Admin-configurable window (default 3 IST calendar days). Query ?days= is a soft hint only.
+    const appConfig = await getOrCreateAppConfig();
+    const configuredDays = Number(appConfig.liveSummaryWindowDays) || LIVE_SUMMARY_WINDOW_DAYS;
+    const queryDays = req.query.days != null ? parseInt(req.query.days, 10) : null;
+    const days =
+      Number.isFinite(queryDays) && queryDays >= 1 && queryDays <= 14
+        ? queryDays
+        : configuredDays;
     const { from, to } = getLiveSummaryAtRange(days);
 
     const mandiCollection = Mandi.collection.name;
@@ -1399,8 +1575,20 @@ const getLiveSummary = async (req, res) => {
       rates = filterLiveSummaryBySearch(rates, searchTerm);
     }
 
+    // Chips from the full (search-applied) set so Cities still lists every location.
     const { statesWithRates, categoriesWithRates, subCategoriesWithRates } =
       buildLiveSummaryChipMetadata(rates);
+
+    const cityQ = typeof req.query.city === 'string' ? req.query.city.trim() : '';
+    const stateQ = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    let locationApplied = false;
+    let locationFallback = false;
+    if (!searchTerm && (cityQ || stateQ)) {
+      const located = applyLiveSummaryLocationFilter(rates, cityQ, stateQ);
+      rates = located.rates;
+      locationApplied = located.locationApplied;
+      locationFallback = located.locationFallback;
+    }
 
     const subCategoriesMeta = await buildLiveSummarySubcategoryMeta(
       subCategoriesWithRates
@@ -1414,6 +1602,8 @@ const getLiveSummary = async (req, res) => {
       categories: categoriesWithRates.length,
       subCategories: subCategoriesWithRates.length,
       searchApplied: Boolean(searchTerm),
+      locationApplied,
+      locationFallback,
     });
 
     res.status(200).json({
@@ -1422,6 +1612,8 @@ const getLiveSummary = async (req, res) => {
       categoriesWithRates,
       subCategoriesWithRates,
       subCategoriesMeta,
+      locationApplied,
+      locationFallback,
       window: {
         days,
         calendarDays: days,
@@ -1647,19 +1839,15 @@ const runAdminTableAggregation = async (filters, { page, limit, skipPagination =
   }
 
   const skip = (page - 1) * limit;
-  const result = await aggregateAdminTable([
-    ...basePipeline,
-    {
-      $facet: {
-        metadata: [{ $count: 'total' }],
-        data: [sortStage, { $skip: skip }, { $limit: limit }],
-      },
-    },
+  // Do not use $facet here: unwinding every latest-doc price row (~70k+) makes the
+  // $facet result exceed Mongo's 100MB document limit and 500s the admin table.
+  const [countResult, data] = await Promise.all([
+    aggregateAdminTable([...basePipeline, { $count: 'total' }]),
+    aggregateAdminTable([...basePipeline, sortStage, { $skip: skip }, { $limit: limit }]),
   ]);
 
-  const facet = result[0] || { metadata: [], data: [] };
-  const total = facet.metadata[0]?.total ?? 0;
-  return { data: facet.data, total };
+  const total = countResult[0]?.total ?? 0;
+  return { data, total };
 };
 
 /** Paginated admin Market Rates table — does not affect mobile live-summary or price-history APIs. */
@@ -1689,6 +1877,7 @@ const getAdminTableData = async (req, res) => {
       },
     });
   } catch (error) {
+    logger.error(`[adminTable] ${error.message}`);
     res.status(500).json({ error: error.message });
   }
 };
@@ -1874,6 +2063,7 @@ export {
   saveOrUpdateMandiCategoryPrices,
   saveCategoryPrices,
   updateCategoryPrice,
+  updateCategoryPriceByEntryId,
   deleteCategoryPrice,
   bulkDeleteCategoryPricesByEntryIds,
   deleteCategoryPriceByEntryId,

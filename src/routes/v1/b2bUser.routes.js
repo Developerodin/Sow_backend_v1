@@ -15,6 +15,7 @@ import {
   addB2BKycDetails,
   getB2BAllAddressesByUserId,
   getB2BKycDetailsByUserId,
+  sendKycReminder,
   updateB2BKycDetails,
   createCategory,
   getAllCategories,
@@ -118,6 +119,7 @@ b2bRoute.put('/:userId/:addressId/active', setB2BAddressActive);
 // Add a B2B KYC details
 b2bRoute.post('/kyc', addB2BKycDetails);
 b2bRoute.post('/kyc-status', changeKYCStatus);
+b2bRoute.post('/kyc-reminder', sendKycReminder);
 
 b2bRoute.post('/kycOwnerImage', uploadOwnerImage);
 b2bRoute.post('/kycWareHouseImage', uploadWarehouseImage);

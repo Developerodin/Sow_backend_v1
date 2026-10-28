@@ -2,6 +2,7 @@ import express from 'express';
 import {
   saveCategoryPrices,
   updateCategoryPrice,
+  updateCategoryPriceByEntryId,
   deleteCategoryPrice,
   bulkDeleteCategoryPricesByEntryIds,
   deleteCategoryPriceByEntryId,
@@ -23,6 +24,7 @@ const router = express.Router();
 router.post('/', saveCategoryPrices);
 router.post('/mandi-prices', saveOrUpdateMandiCategoryPrices);
 router.post('/prices/bulk-delete', bulkDeleteCategoryPricesByEntryIds);
+router.patch('/prices/:documentId/:priceEntryId', updateCategoryPriceByEntryId);
 router.delete('/prices/:documentId/:priceEntryId', deleteCategoryPriceByEntryId);
 router.patch('/:mandiId/:category/:subCategory', updateCategoryPrice);
 router.delete('/:mandiId/:category/:subCategory', deleteCategoryPrice);
@@ -168,6 +170,16 @@ export default router;
  *         schema:
  *           type: string
  *         description: Optional case-insensitive substring on mandi name, state, category, subCategory
+ *       - in: query
+ *         name: city
+ *         schema:
+ *           type: string
+ *         description: Optional location filter (matches mandi.city or mandi.state). Ignored when search is present. Falls back to all rates if no mandi matches.
+ *       - in: query
+ *         name: state
+ *         schema:
+ *           type: string
+ *         description: Optional location filter (matches mandi.state or mandi.city). Used with city from the user's address.
  *     responses:
  *       "200":
  *         description: Live summary retrieved successfully

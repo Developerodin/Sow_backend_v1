@@ -1500,6 +1500,67 @@ const updateKycDetailsByUserId = async (req, res) => {
 
 
 
+const evaluateKycCompletion = (kycDetails) => {
+  if (!kycDetails) {
+    return {
+      status: 'missing',
+      severity: 'error',
+      title: 'KYC Required',
+      message: 'Please complete your KYC to unlock trading features.',
+      isComplete: false,
+    };
+  }
+
+  if (kycDetails.status === 'approved') {
+    return {
+      status: 'approved',
+      severity: 'success',
+      title: 'KYC Approved',
+      message: 'Your KYC is verified.',
+      isComplete: true,
+    };
+  }
+
+  if (kycDetails.status === 'rejected') {
+    return {
+      status: 'rejected',
+      severity: 'error',
+      title: 'KYC Verification Incomplete',
+      message: kycDetails.remarks || 'Your KYC was rejected. Please update and resubmit.',
+      isComplete: false,
+    };
+  }
+
+  const hasPan = !!(kycDetails.panNumber || kycDetails.panImage);
+  const hasAadhar = !!(kycDetails.aadharFrontImage || kycDetails.aadharBackImage);
+  const hasGst = !!(kycDetails.gstinNumber || kycDetails.gstinImage);
+  const hasOwner = Array.isArray(kycDetails.OwnerImage) && kycDetails.OwnerImage.length > 0;
+
+  if (!hasPan || !hasAadhar) {
+    return {
+      status: 'incomplete',
+      severity: 'error',
+      title: 'KYC Incomplete',
+      message: 'Some required KYC documents are missing. Please finish your KYC.',
+      isComplete: false,
+      missing: {
+        pan: !hasPan,
+        aadhar: !hasAadhar,
+        gstin: !hasGst,
+        ownerImage: !hasOwner,
+      },
+    };
+  }
+
+  return {
+    status: kycDetails.status || 'pending',
+    severity: 'warning',
+    title: 'KYC Under Review',
+    message: 'Your KYC is under review. We will notify you once verified.',
+    isComplete: false,
+  };
+};
+
  const getB2BKycDetailsByUserId = async (req, res) => {
   try {
     const { userId } = req.params;
@@ -1507,7 +1568,11 @@ const updateKycDetailsByUserId = async (req, res) => {
     const kycDetails = await B2BKYC.findOne({ userId });
 
     if (!kycDetails) {
-      return res.status(404).json({ success: false, message: 'KYC details not found for this user' });
+      return res.status(200).json({
+        success: true,
+        data: null,
+        completion: evaluateKycCompletion(null),
+      });
     }
 
     res.status(200).json({ 
@@ -1516,10 +1581,77 @@ const updateKycDetailsByUserId = async (req, res) => {
         ...kycDetails.toObject(),
         totalOwnerImages: kycDetails.OwnerImage ? kycDetails.OwnerImage.length : 0,
         totalWarehouseImages: kycDetails.WareHouseImage ? kycDetails.WareHouseImage.length : 0
-      }
+      },
+      completion: evaluateKycCompletion(kycDetails),
     });
   } catch (error) {
     res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Admin: send KYC reminder (push + in-app) for missing/incomplete KYC.
+ * Body: { userId } or { userIds: [] }, optional { force: true } to skip 24h cooldown.
+ */
+const sendKycReminder = async (req, res) => {
+  try {
+    const { userId, userIds, force = false } = req.body;
+    const ids = userIds && Array.isArray(userIds) ? userIds : userId ? [userId] : [];
+
+    if (ids.length === 0) {
+      return res.status(400).json({ message: 'userId or userIds is required' });
+    }
+
+    const results = [];
+    const cooldownMs = 24 * 60 * 60 * 1000;
+
+    for (const id of ids) {
+      // eslint-disable-next-line no-await-in-loop
+      const user = await B2BUser.findById(id);
+      if (!user) {
+        results.push({ userId: id, ok: false, reason: 'user_not_found' });
+        continue;
+      }
+
+      // eslint-disable-next-line no-await-in-loop
+      const kyc = await B2BKYC.findOne({ userId: id });
+      const completion = evaluateKycCompletion(kyc);
+
+      if (completion.isComplete || completion.status === 'approved') {
+        results.push({ userId: id, ok: false, reason: 'kyc_already_complete' });
+        continue;
+      }
+
+      const last = user.membership?.lastKycReminderAt || user.lastKycReminderAt;
+      if (!force && last && Date.now() - new Date(last).getTime() < cooldownMs) {
+        results.push({ userId: id, ok: false, reason: 'cooldown', lastKycReminderAt: last });
+        continue;
+      }
+
+      const title = completion.title || 'Complete your KYC';
+      const body =
+        completion.message ||
+        'Please complete your KYC verification to continue using Scrap on Wheels.';
+
+      // eslint-disable-next-line no-await-in-loop
+      await sendNotificationByUserId(id, title, body, {
+        type: 'kyc_reminder',
+        kycStatus: completion.status,
+      });
+
+      if (!user.membership) user.membership = {};
+      user.membership.lastKycReminderAt = new Date();
+      user.markModified('membership');
+      // eslint-disable-next-line no-await-in-loop
+      await user.save();
+
+      results.push({ userId: id, ok: true, completion });
+    }
+
+    res.status(200).json({ message: 'KYC reminders processed', results });
+  } catch (error) {
+    console.error('sendKycReminder error:', error);
+    res.status(500).json({ message: error.message });
   }
 };
 
@@ -1906,6 +2038,7 @@ export {
   addB2BKycDetails,
   getB2BAllAddressesByUserId,
   getB2BKycDetailsByUserId,
+  sendKycReminder,
   updateB2BKycDetails,
   createCategory,
   getAllCategories,

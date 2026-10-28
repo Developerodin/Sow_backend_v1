@@ -9,7 +9,11 @@ import MandiCategoryPrice from '../models/MandiRates.model.js';
 import Mandi from '../models/Mandi.model.js';
 import Category from '../models/category.modal.js';
 import SubCategory from '../models/subCategory.modal.js';
-import { notifyMandiRatesUpdated } from '../controllers/pushNotifications.controller.js';
+import {
+  notifyMandiRatesUpdated,
+  notifyMandiRatesUpdatedForMandis,
+} from '../controllers/pushNotifications.controller.js';
+import { getOrCreateAppConfig } from './appConfig.service.js';
 
 const openai = new OpenAI({ apiKey: config.openai.apiKey });
 
@@ -926,7 +930,19 @@ const parseAndUpdate = async (message) => {
 
   if (persistedCount > 0) {
     try {
-      await notifyMandiRatesUpdated();
+      const mandiIdsForNotify = [
+        ...new Set(
+          (matchedData.matchedRates || []).flatMap((rate) =>
+            (rate.mandiPrices || []).map((mp) => String(mp.mandi))
+          )
+        ),
+      ];
+      const appConfig = await getOrCreateAppConfig();
+      if (appConfig.targetedRatePush && mandiIdsForNotify.length > 0) {
+        await notifyMandiRatesUpdatedForMandis(mandiIdsForNotify);
+      } else {
+        await notifyMandiRatesUpdated();
+      }
       console.log(
         LOG_PREFIX,
         `sent rate-update notification after persisting ${persistedCount} change(s) ` +

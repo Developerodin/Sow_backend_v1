@@ -1,5 +1,3 @@
-
-
 import mongoose from 'mongoose';
 
 const planSchema = new mongoose.Schema({
@@ -10,15 +8,41 @@ const planSchema = new mongoose.Schema({
   },
   price: {
     type: String,
-    required: true,
+    required: false,
+  },
+  amountInPaise: {
+    type: Number,
+    required: false,
+    default: 230000,
+  },
+  gstInclusive: {
+    type: Boolean,
+    default: true,
+  },
+  billingPeriod: {
+    type: String,
+    enum: ['yearly', 'monthly'],
+    default: 'yearly',
+  },
+  trialDays: {
+    type: Number,
+    default: 30,
+  },
+  currency: {
+    type: String,
+    default: 'INR',
+  },
+  active: {
+    type: Boolean,
+    default: true,
   },
   features: {
     type: String,
-    required: true,
+    required: false,
   },
   priceType: {
     type: String,
-    required: true,
+    required: false,
   },
   createdAt: {
     type: Date,

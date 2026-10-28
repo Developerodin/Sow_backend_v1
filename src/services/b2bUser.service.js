@@ -1,6 +1,25 @@
 import B2BUser from '../models/b2bUser.modal.js';
 import ApiError from '../utils/ApiError.js';
 import httpStatus from 'http-status';
+import { getOrCreateAppConfig } from './appConfig.service.js';
+import Order from '../models/B2bOrder.model.js';
+
+const VALID_ROLES = ['Retailer', 'Wholesaler', 'Mediator', 'Factory'];
+
+const buildTrialMembership = async () => {
+  const config = await getOrCreateAppConfig();
+  const trialDays = Number(config.defaultTrialDays) || 30;
+  const trialStartsAt = new Date();
+  const trialEndsAt = new Date(trialStartsAt);
+  trialEndsAt.setDate(trialEndsAt.getDate() + trialDays);
+  return {
+    status: 'trial',
+    trialStartsAt,
+    trialEndsAt,
+    currentPeriodStart: trialStartsAt,
+    currentPeriodEnd: trialEndsAt,
+  };
+};
 
 /**
  * Create a new B2B user
@@ -9,7 +28,6 @@ import httpStatus from 'http-status';
  */
 const createB2BUser = async (userBody) => {
   if (Array.isArray(userBody.category)) {
-    // Normalize the category to be an array of objects
     userBody.category = userBody.category.map((cat) =>
       typeof cat === 'string' ? { name: cat } : cat
     );
@@ -23,17 +41,16 @@ const createB2BUser = async (userBody) => {
   if (userBody.email && (await B2BUser.isEmailTaken(userBody.email))) {
     throw new ApiError(httpStatus.BAD_REQUEST, 'Email already taken');
   }
+
+  if (!userBody.membership) {
+    userBody.membership = await buildTrialMembership();
+  }
+
   return B2BUser.create(userBody);
 };
 
 /**
  * Query for B2B users
- * @param {Object} filter - MongoDB filter
- * @param {Object} options - Query options
- * @param {string} [options.sortBy] - Sort option in the format: sortField:(desc|asc)
- * @param {number} [options.limit] - Maximum number of results per page (default = 10)
- * @param {number} [options.page] - Current page (default = 1)
- * @returns {Promise<QueryResult>}
  */
 const queryB2BUsers = async (filter, options) => {
   const users = await B2BUser.paginate(filter, options);
@@ -42,8 +59,6 @@ const queryB2BUsers = async (filter, options) => {
 
 /**
  * Get B2B user by ID
- * @param {ObjectId} id
- * @returns {Promise<B2BUser>}
  */
 const getB2BUserById = async (id) => {
   const user = await B2BUser.findById(id);
@@ -55,8 +70,6 @@ const getB2BUserById = async (id) => {
 
 /**
  * Get B2B user by phone number
- * @param {string} phoneNumber
- * @returns {Promise<B2BUser>}
  */
 const getB2BUserByPhoneNumber = async (phoneNumber) => {
   return B2BUser.findOne({ phoneNumber });
@@ -64,18 +77,13 @@ const getB2BUserByPhoneNumber = async (phoneNumber) => {
 
 /**
  * Get B2B user by email
- * @param {string} email
- * @returns {Promise<B2BUser>}
  */
 const getB2BUserByEmail = async (email) => {
   return B2BUser.findOne({ email });
 };
 
 /**
- * Update B2B user by ID
- * @param {ObjectId} userId
- * @param {Object} updateBody
- * @returns {Promise<B2BUser>}
+ * Update B2B user by ID — role switch preserves KYC, orders, phone, and account.
  */
 const updateB2BUserById = async (userId, updateBody) => {
   const user = await getB2BUserById(userId);
@@ -88,15 +96,47 @@ const updateB2BUserById = async (userId, updateBody) => {
   if (updateBody.email && (await B2BUser.isEmailTaken(updateBody.email, userId))) {
     throw new ApiError(httpStatus.BAD_REQUEST, 'Email already taken');
   }
+
+  let roleChangeWarning = null;
+
+  if (updateBody.registerAs !== undefined) {
+    if (!VALID_ROLES.includes(updateBody.registerAs)) {
+      throw new ApiError(
+        httpStatus.BAD_REQUEST,
+        `registerAs must be one of: ${VALID_ROLES.join(', ')}`
+      );
+    }
+
+    if (updateBody.registerAs !== user.registerAs) {
+      const openOrders = await Order.countDocuments({
+        $or: [{ orderBy: userId }, { orderTo: userId }],
+        orderStatus: { $nin: ['Completed', 'Cancelled', 'Rejected'] },
+      }).catch(() => 0);
+
+      roleChangeWarning =
+        openOrders > 0
+          ? `Role changed from ${user.registerAs} to ${updateBody.registerAs}. ${openOrders} open order(s) remain unchanged.`
+          : `Role changed from ${user.registerAs} to ${updateBody.registerAs}. KYC and history preserved.`;
+
+      user.previousRegisterAs = user.registerAs;
+      user.roleChangedAt = new Date();
+      user.registerAs = updateBody.registerAs;
+      delete updateBody.registerAs;
+    }
+  }
+
   Object.assign(user, updateBody);
   await user.save();
-  return user;
+
+  const result = user.toJSON ? user.toJSON() : user;
+  if (roleChangeWarning) {
+    result.roleChangeWarning = roleChangeWarning;
+  }
+  return result;
 };
 
 /**
  * Delete B2B user by ID
- * @param {ObjectId} userId
- * @returns {Promise<B2BUser>}
  */
 const deleteB2BUserById = async (userId) => {
   const user = await getB2BUserById(userId);
@@ -104,6 +144,18 @@ const deleteB2BUserById = async (userId) => {
     throw new ApiError(httpStatus.NOT_FOUND, 'B2B User not found');
   }
   await user.remove();
+  return user;
+};
+
+/**
+ * Ensure existing users without membership get a one-time fresh trial.
+ */
+const ensureMembershipTrial = async (user) => {
+  if (user.membership && user.membership.status) {
+    return user;
+  }
+  user.membership = await buildTrialMembership();
+  await user.save();
   return user;
 };
 
@@ -115,4 +167,7 @@ export {
   getB2BUserByEmail,
   updateB2BUserById,
   deleteB2BUserById,
+  ensureMembershipTrial,
+  buildTrialMembership,
+  VALID_ROLES,
 };
