@@ -1,4 +1,6 @@
 import B2BUser from '../models/b2bUser.modal.js';
+import B2BKYC from '../models/b2buserKyc.model.js';
+import { isKycRecordApproved } from './kycCompletion.service.js';
 import ApiError from '../utils/ApiError.js';
 import httpStatus from 'http-status';
 import { getOrCreateAppConfig } from './appConfig.service.js';
@@ -42,10 +44,7 @@ const createB2BUser = async (userBody) => {
     throw new ApiError(httpStatus.BAD_REQUEST, 'Email already taken');
   }
 
-  if (!userBody.membership) {
-    userBody.membership = await buildTrialMembership();
-  }
-
+  // Trial membership starts only after KYC is approved.
   return B2BUser.create(userBody);
 };
 
@@ -147,12 +146,60 @@ const deleteB2BUserById = async (userId) => {
   return user;
 };
 
+const isUserKycApproved = async (user) => {
+  if (!user) return false;
+  if (user.isKYCVerified) return true;
+
+  const userId = user._id || user.id;
+  let kyc = await B2BKYC.findOne({ userId }).lean();
+  if (!kyc && userId) {
+    kyc = await B2BKYC.findOne({ userId: String(userId) }).lean();
+  }
+
+  const approved = isKycRecordApproved(kyc);
+  if (approved && !user.isKYCVerified) {
+    await B2BUser.findByIdAndUpdate(userId, { isKYCVerified: true });
+  }
+  return approved;
+};
+
+
+const hasMembershipStarted = (membership) => {
+  const status = membership?.status;
+  if (status === 'active' || status === 'expired' || status === 'cancelled') return true;
+  if (status === 'trial' && (membership.trialStartsAt || membership.trialEndsAt)) return true;
+  return false;
+};
+
 /**
- * Ensure existing users without membership get a one-time fresh trial.
+ * Start the 30-day trial only after KYC approval. Never restart a trial
+ * that already ran or a paid / expired membership.
+ */
+const startTrialAfterKycApproval = async (userId) => {
+  const user = await B2BUser.findById(userId);
+  if (!user) return null;
+
+  user.isKYCVerified = true;
+  if (!hasMembershipStarted(user.membership)) {
+    user.membership = await buildTrialMembership();
+  }
+  await user.save();
+  return user;
+};
+
+/**
+ * Ensure KYC-approved users without membership get a one-time trial.
  */
 const ensureMembershipTrial = async (user) => {
-  if (user.membership && user.membership.status) {
+  if (hasMembershipStarted(user.membership)) {
     return user;
+  }
+  const kycApproved = await isUserKycApproved(user);
+  if (!kycApproved) {
+    return user;
+  }
+  if (!user.isKYCVerified) {
+    user.isKYCVerified = true;
   }
   user.membership = await buildTrialMembership();
   await user.save();
@@ -168,6 +215,8 @@ export {
   updateB2BUserById,
   deleteB2BUserById,
   ensureMembershipTrial,
+  startTrialAfterKycApproval,
+  isUserKycApproved,
   buildTrialMembership,
   VALID_ROLES,
 };

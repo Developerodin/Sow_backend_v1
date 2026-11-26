@@ -33,7 +33,7 @@ const paymentOrderSchema = mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['created', 'paid', 'failed'],
+      enum: ['created', 'paid', 'failed', 'refunded', 'cancelled'],
       default: 'created',
       index: true,
     },
@@ -56,6 +56,13 @@ const paymentOrderSchema = mongoose.Schema(
       type: mongoose.Schema.Types.Mixed,
       required: false,
     },
+    paidAt: { type: Date },
+    failedAt: { type: Date },
+    refundedAt: { type: Date },
+    failureReason: { type: String },
+    activationApplied: { type: Boolean, default: false },
+    lastWebhookEvent: { type: String },
+    refundId: { type: String, sparse: true },
   },
   { timestamps: true }
 );

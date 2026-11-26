@@ -25,8 +25,17 @@ if (config.env !== 'test') {
 // set security HTTP headers
 app.use(helmet());
 
-// parse json request body
-app.use(express.json({ limit: '50mb' }));
+// parse json request body (preserve raw body for Razorpay webhook HMAC)
+app.use(
+  express.json({
+    limit: '50mb',
+    verify: (req, res, buf) => {
+      if (req.originalUrl?.includes('/membership/webhook')) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 
 // parse urlencoded request body
 app.use(express.urlencoded({ limit: '50mb', extended: true }));

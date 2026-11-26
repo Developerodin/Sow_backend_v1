@@ -144,7 +144,7 @@ const b2bUserSchema = mongoose.Schema(
     status: {
       type: String,
       enum: ['trial', 'active', 'expired', 'cancelled'],
-      default: 'trial',
+      required: false,
     },
     trialStartsAt: { type: Date },
     trialEndsAt: { type: Date },
@@ -157,6 +157,12 @@ const b2bUserSchema = mongoose.Schema(
     },
     razorpayCustomerId: { type: String, required: false },
     lastKycReminderAt: { type: Date, required: false },
+    lastPaymentOrderId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'PaymentOrder',
+      required: false,
+    },
+    lastRazorpayPaymentId: { type: String, required: false },
   },
   previousRegisterAs: {
     type: String,

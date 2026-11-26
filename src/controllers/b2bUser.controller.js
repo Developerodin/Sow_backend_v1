@@ -3,6 +3,7 @@ import pick from '../utils/pick.js';
 import ApiError from '../utils/ApiError.js';
 import catchAsync from '../utils/catchAsync.js';
 import * as b2bUserService from '../services/b2bUser.service.js';
+import { evaluateKycCompletion } from '../services/kycCompletion.service.js';
 import B2BAddress from '../models/b2buserAddress.model.js';
 import B2BKYC from '../models/b2buserKyc.model.js';
 import B2BUser from '../models/b2bUser.modal.js';
@@ -1500,67 +1501,6 @@ const updateKycDetailsByUserId = async (req, res) => {
 
 
 
-const evaluateKycCompletion = (kycDetails) => {
-  if (!kycDetails) {
-    return {
-      status: 'missing',
-      severity: 'error',
-      title: 'KYC Required',
-      message: 'Please complete your KYC to unlock trading features.',
-      isComplete: false,
-    };
-  }
-
-  if (kycDetails.status === 'approved') {
-    return {
-      status: 'approved',
-      severity: 'success',
-      title: 'KYC Approved',
-      message: 'Your KYC is verified.',
-      isComplete: true,
-    };
-  }
-
-  if (kycDetails.status === 'rejected') {
-    return {
-      status: 'rejected',
-      severity: 'error',
-      title: 'KYC Verification Incomplete',
-      message: kycDetails.remarks || 'Your KYC was rejected. Please update and resubmit.',
-      isComplete: false,
-    };
-  }
-
-  const hasPan = !!(kycDetails.panNumber || kycDetails.panImage);
-  const hasAadhar = !!(kycDetails.aadharFrontImage || kycDetails.aadharBackImage);
-  const hasGst = !!(kycDetails.gstinNumber || kycDetails.gstinImage);
-  const hasOwner = Array.isArray(kycDetails.OwnerImage) && kycDetails.OwnerImage.length > 0;
-
-  if (!hasPan || !hasAadhar) {
-    return {
-      status: 'incomplete',
-      severity: 'error',
-      title: 'KYC Incomplete',
-      message: 'Some required KYC documents are missing. Please finish your KYC.',
-      isComplete: false,
-      missing: {
-        pan: !hasPan,
-        aadhar: !hasAadhar,
-        gstin: !hasGst,
-        ownerImage: !hasOwner,
-      },
-    };
-  }
-
-  return {
-    status: kycDetails.status || 'pending',
-    severity: 'warning',
-    title: 'KYC Under Review',
-    message: 'Your KYC is under review. We will notify you once verified.',
-    isComplete: false,
-  };
-};
-
  const getB2BKycDetailsByUserId = async (req, res) => {
   try {
     const { userId } = req.params;
@@ -1666,13 +1606,14 @@ const changeKYCStatus = async (req, res) => {
     }
 
     const kyc = await B2BKYC.findById(kycId);
+    if (!kyc) return res.status(404).json({ message: 'KYC entry not found' });
    
     const getStatusMessage = (status) => {
       switch (status) {
         case 'approved':
           return {
             title: '🎉 KYC Approved!',
-            body: 'Congratulations! Your KYC verification has been approved. You can now access all B2B features and start trading.'
+            body: 'Your KYC is approved and your free trial has started. After one month you will need to pay for membership to continue.'
           };
         case 'rejected':
           return {
@@ -1688,17 +1629,19 @@ const changeKYCStatus = async (req, res) => {
       }
     };
 
-    const statusMessage = getStatusMessage(status);
-    const data = { status: status };
-
-    // Send notification to the user who created the order
-   
-    await sendNotificationByUserId(kyc.userId, statusMessage.title, statusMessage.body, data);
-    if (!kyc) return res.status(404).json({ message: 'KYC entry not found' });
-
     kyc.status = status;
     if (remarks) kyc.remarks = remarks;
     await kyc.save();
+
+    if (status === 'approved') {
+      await b2bUserService.startTrialAfterKycApproval(kyc.userId);
+    } else if (status === 'rejected') {
+      await B2BUser.findByIdAndUpdate(kyc.userId, { isKYCVerified: false });
+    }
+
+    const statusMessage = getStatusMessage(status);
+    const data = { status: status };
+    await sendNotificationByUserId(kyc.userId, statusMessage.title, statusMessage.body, data);
 
     res.status(200).json({ message: 'KYC status updated successfully', kyc });
   } catch (error) {

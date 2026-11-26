@@ -23,8 +23,10 @@ export const loginController = async (req, res) => {
     }
 
     // Generate a JSON Web Token (JWT) for authentication
-    const token = jwt.sign({ userId: admin._id }, 'your-secret-key', {
-      expiresIn: '1h', // You can adjust the token expiration time
+    const secret =
+      process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET || 'your-secret-key';
+    const token = jwt.sign({ userId: admin._id }, secret, {
+      expiresIn: process.env.ADMIN_JWT_EXPIRES_IN || '7d',
     });
 
     // Send the token in the response
