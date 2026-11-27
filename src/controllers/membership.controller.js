@@ -19,11 +19,11 @@ export const getMembershipStatus = async (req, res) => {
     if (!user) return res.status(404).json({ message: 'User not found' });
 
     const kycApproved = await isUserKycApproved(user);
+    // Trial starts only after KYC approval (never restarts existing trial/active).
     if (kycApproved) {
       user = await ensureMembershipTrial(user);
     }
     const appConfig = await getOrCreateAppConfig();
-    const access = resolveMembershipAccess(user.membership, appConfig.membershipEnforcement);
 
     const now = new Date();
     if (
@@ -42,13 +42,28 @@ export const getMembershipStatus = async (req, res) => {
       await user.save();
     }
 
+    const access = resolveMembershipAccess(user.membership, appConfig.membershipEnforcement);
+
+    /**
+     * Backend-first / old-app compatibility:
+     * Older Collectors builds gate only on `hasAccess` and do not read `kycApproved`.
+     * Until the new app is live, incomplete-KYC users must not be membership-blocked
+     * (new app already fail-opens when !kycApproved; KYC modal handles them).
+     */
+    const hasAccess = kycApproved ? access.hasAccess : true;
+    const accessReason = kycApproved
+      ? access.reason
+      : appConfig.membershipEnforcement
+        ? 'kyc_pending'
+        : access.reason;
+
     const plan = await getActiveYearlyPlan(user.membership?.planId);
 
     res.status(200).json({
       membership: user.membership,
       kycApproved,
-      hasAccess: resolveMembershipAccess(user.membership, appConfig.membershipEnforcement).hasAccess,
-      accessReason: access.reason,
+      hasAccess,
+      accessReason,
       membershipEnforcement: appConfig.membershipEnforcement,
       plan: {
         id: plan._id,
