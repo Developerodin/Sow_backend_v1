@@ -919,10 +919,15 @@ const computeChronologicalPriceDifferenceForLine = (
 };
 
 /**
- * Load all MandiCategoryPrice documents grouped by mandi id string.
+ * Load MandiCategoryPrice documents grouped by mandi id string.
+ * When `from`/`to` are provided (live-summary), strip out-of-window price lines in Mongo
+ * so we do not pull multi-thousand-line history arrays into Node (was ~5min on prod).
+ * Exact IST date+time filtering still runs in Node afterward — same card filters as before.
+ * @param {Iterable<string>} mandiIdStrings
+ * @param {{ from?: Date, to?: Date } | null} [window]
  * @returns {Promise<Map<string, Array>>}
  */
-const loadMandiDocsByMandiId = async (mandiIdStrings) => {
+const loadMandiDocsByMandiId = async (mandiIdStrings, window = null) => {
   /** @type {Map<string, Array>} */
   const historyByMandiId = new Map();
   const ids = [...mandiIdStrings].filter(Boolean);
@@ -934,9 +939,61 @@ const loadMandiDocsByMandiId = async (mandiIdStrings) => {
 
   if (objectIds.length === 0) return historyByMandiId;
 
-  const allMandiDocs = await MandiCategoryPrice.find({
-    mandi: { $in: objectIds },
-  }).lean();
+  const from = window?.from instanceof Date ? window.from : null;
+  const to = window?.to instanceof Date ? window.to : null;
+  const useWindow = Boolean(from && to);
+
+  let allMandiDocs;
+  if (useWindow) {
+    // Keep dated lines inside [from,to]; keep undated lines only when the parent
+    // doc was touched in-window (Node uses parentUpdatedAt for those timestamps).
+    allMandiDocs = await MandiCategoryPrice.aggregate([
+      { $match: { mandi: { $in: objectIds } } },
+      {
+        $project: {
+          mandi: 1,
+          updatedAt: 1,
+          createdAt: 1,
+          categoryPrices: {
+            $filter: {
+              input: { $ifNull: ['$categoryPrices', []] },
+              as: 'cp',
+              cond: {
+                $or: [
+                  {
+                    $and: [
+                      { $ne: ['$$cp.date', null] },
+                      { $gte: ['$$cp.date', from] },
+                      { $lte: ['$$cp.date', to] },
+                    ],
+                  },
+                  {
+                    $and: [
+                      // null / missing date → Node uses parent updatedAt for the line timestamp
+                      { $eq: ['$$cp.date', null] },
+                      { $gte: ['$updatedAt', from] },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { 'categoryPrices.0': { $exists: true } },
+            { updatedAt: { $gte: from } },
+          ],
+        },
+      },
+    ]).allowDiskUse(true);
+  } else {
+    allMandiDocs = await MandiCategoryPrice.find({
+      mandi: { $in: objectIds },
+    }).lean();
+  }
 
   for (const row of allMandiDocs) {
     const key = String(row.mandi);
@@ -1001,7 +1058,7 @@ const enrichLiveSummaryWithWindowPriceDifferences = async (
       if (rawId == null) continue;
       mandiIdStrings.add(String(rawId));
     }
-    historyByMandiId = await loadMandiDocsByMandiId(mandiIdStrings);
+    historyByMandiId = await loadMandiDocsByMandiId(mandiIdStrings, { from, to });
   }
 
   return bases.map((base) => {
@@ -1398,38 +1455,27 @@ const getLiveSummary = async (req, res) => {
           $or: [{ updatedAt: { $gte: from } }, { 'categoryPrices.date': { $gte: from } }],
         },
       },
+      // Filter to in-window dates first, then $max — avoids scanning huge arrays with $reduce.
       {
         $addFields: {
-          maxPriceDateInWindow: {
-            $reduce: {
+          _pricedInWindow: {
+            $filter: {
               input: { $ifNull: ['$categoryPrices', []] },
-              initialValue: null,
-              in: {
-                $let: {
-                  vars: { d: '$$this.date' },
-                  in: {
-                    $cond: [
-                      {
-                        $or: [
-                          { $eq: ['$$d', null] },
-                          { $lt: ['$$d', from] },
-                          { $gt: ['$$d', to] },
-                        ],
-                      },
-                      '$$value',
-                      {
-                        $cond: [
-                          { $eq: ['$$value', null] },
-                          '$$d',
-                          { $max: ['$$value', '$$d'] },
-                        ],
-                      },
-                    ],
-                  },
-                },
+              as: 'cp',
+              cond: {
+                $and: [
+                  { $ne: ['$$cp.date', null] },
+                  { $gte: ['$$cp.date', from] },
+                  { $lte: ['$$cp.date', to] },
+                ],
               },
             },
           },
+        },
+      },
+      {
+        $addFields: {
+          maxPriceDateInWindow: { $max: '$_pricedInWindow.date' },
         },
       },
       {
@@ -1497,7 +1543,8 @@ const getLiveSummary = async (req, res) => {
         })
         .filter(Boolean)
     );
-    const historyByMandiId = await loadMandiDocsByMandiId(mandiIdStrings);
+    // Same IST window as card filters — only pull in-window lines from Mongo.
+    const historyByMandiId = await loadMandiDocsByMandiId(mandiIdStrings, { from, to });
     const mergedRows = mergeCategoryPricesFromAllMandiDocs(rows, historyByMandiId);
 
     logLiveSummaryStage('merged', {
