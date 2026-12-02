@@ -746,6 +746,12 @@ const matchEntities = async (parsedData) => {
  * @param {string} time - Time string (HH:MM AM/PM)
  * @returns {Promise<Object>} Updated documents count
  */
+/**
+ * Persist AI-matched rates with one load/save per mandi (same pattern as Excel
+ * mandi-prices upload). Saving after every single line used to race Mongoose
+ * optimistic concurrency (__v) on busy docs like Mandi Gobindgarh and abort the
+ * whole job with VersionError — leaving other mandis / later lines unwritten.
+ */
 const updateDatabase = async (matchedData, date, time) => {
   const updatedDocuments = [];
   let mandiCategoryPricesCount = 0;
@@ -757,8 +763,14 @@ const updateDatabase = async (matchedData, date, time) => {
     matchedRatesCount: matchedData.matchedRates?.length ?? 0,
   });
 
-  for (const rate of matchedData.matchedRates) {
-    // Skip if category is null or unknown
+  const dateObj = new Date(date);
+  const dayKey = !Number.isNaN(dateObj.getTime())
+    ? dateObj.toISOString().split('T')[0]
+    : null;
+
+  // Flatten → group by mandi so each document is touched once.
+  const entriesByMandi = new Map();
+  for (const rate of matchedData.matchedRates || []) {
     if (!rate.category || rate.category.toLowerCase() === 'null' || rate.category.toLowerCase() === 'unknown') {
       continue;
     }
@@ -777,75 +789,114 @@ const updateDatabase = async (matchedData, date, time) => {
       continue;
     }
 
-    for (const mandiPrice of rate.mandiPrices) {
-      // Skip if mandi is invalid
-      if (!mandiPrice.mandi) {
-        continue;
-      }
-
-      // Find or create MandiCategoryPrice document
-      let mandiCategoryPrice = await MandiCategoryPrice.findOne({
-        mandi: mandiPrice.mandi,
-      });
-
-      if (!mandiCategoryPrice) {
-        mandiCategoryPrice = await MandiCategoryPrice.create({
-          mandi: mandiPrice.mandi,
-          categoryPrices: [],
-        });
-      }
-
-      // Check if category price already exists for this date/time
-      const dateObj = new Date(date);
-      const existingPriceIndex = mandiCategoryPrice.categoryPrices.findIndex(
-        (cp) =>
-          cp.category === rate.category &&
-          (cp.subCategory || '').trim() === subCategoryValue &&
-          cp.date &&
-          new Date(cp.date).toISOString().split('T')[0] === dateObj.toISOString().split('T')[0] &&
-          cp.time === time
-      );
-
-      const categoryPriceData = {
+    for (const mandiPrice of rate.mandiPrices || []) {
+      if (!mandiPrice?.mandi) continue;
+      const mandiId = String(mandiPrice.mandi);
+      if (!entriesByMandi.has(mandiId)) entriesByMandi.set(mandiId, []);
+      entriesByMandi.get(mandiId).push({
+        mandiId: mandiPrice.mandi,
         category: rate.category,
-        subCategory: subCategoryValue,
+        subCategoryValue,
         price: mandiPrice.price,
         priceDifference: mandiPrice.priceDifference || null,
         unit: mandiPrice.unit || 'Ton',
-        date: dateObj,
-        time: time,
-      };
+      });
+    }
+  }
+
+  const isVersionError = (err) =>
+    err?.name === 'VersionError' ||
+    /No matching document found for id/i.test(err?.message || '');
+
+  const applyEntriesToDoc = (doc, entries) => {
+    let inserted = 0;
+    let updated = 0;
+    for (const entry of entries) {
+      const existingPriceIndex = doc.categoryPrices.findIndex(
+        (cp) =>
+          cp.category === entry.category &&
+          (cp.subCategory || '').trim() === entry.subCategoryValue &&
+          cp.date &&
+          new Date(cp.date).toISOString().split('T')[0] === dayKey &&
+          cp.time === time
+      );
 
       if (existingPriceIndex >= 0) {
-        // Update existing price
-        mandiCategoryPrice.categoryPrices[existingPriceIndex] = categoryPriceData;
-        mandiCategoryPricesUpdatedCount++;
-        console.log(LOG_PREFIX, 'updateDatabase: replaced existing row (same date/time/category/subCategory)', {
-          mandiId: mandiPrice.mandi?.toString?.(),
-          category: rate.category,
-          subCategory: subCategoryValue,
-          date,
-          time,
-        });
+        const existing = doc.categoryPrices[existingPriceIndex];
+        existing.category = entry.category;
+        existing.subCategory = entry.subCategoryValue;
+        existing.price = entry.price;
+        existing.priceDifference = entry.priceDifference;
+        existing.unit = entry.unit;
+        existing.date = dateObj;
+        existing.time = time;
+        updated += 1;
       } else {
-        // Add new price
-        mandiCategoryPrice.categoryPrices.push(categoryPriceData);
-        mandiCategoryPricesCount++;
-        console.log(LOG_PREFIX, 'updateDatabase: appended new price row', {
-          mandiId: mandiPrice.mandi?.toString?.(),
-          category: rate.category,
-          subCategory: subCategoryValue,
-          price: mandiPrice.price,
-          date,
+        doc.categoryPrices.push({
+          category: entry.category,
+          subCategory: entry.subCategoryValue,
+          price: entry.price,
+          priceDifference: entry.priceDifference,
+          unit: entry.unit,
+          date: dateObj,
           time,
         });
-      }
-
-      await mandiCategoryPrice.save();
-      if (!updatedDocuments.find(doc => doc._id.toString() === mandiCategoryPrice._id.toString())) {
-        updatedDocuments.push(mandiCategoryPrice);
+        inserted += 1;
       }
     }
+    return { inserted, updated };
+  };
+
+  const MAX_SAVE_ATTEMPTS = 3;
+
+  for (const [mandiKey, entries] of entriesByMandi) {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= MAX_SAVE_ATTEMPTS; attempt++) {
+      try {
+        // Prefer latest doc (matches Excel upload + live-summary read path).
+        let doc = await MandiCategoryPrice.findOne({ mandi: entries[0].mandiId }).sort({
+          updatedAt: -1,
+        });
+        if (!doc) {
+          doc = new MandiCategoryPrice({ mandi: entries[0].mandiId, categoryPrices: [] });
+        }
+
+        const { inserted, updated } = applyEntriesToDoc(doc, entries);
+        await doc.save();
+
+        mandiCategoryPricesCount += inserted;
+        mandiCategoryPricesUpdatedCount += updated;
+        if (!updatedDocuments.find((d) => d._id.toString() === doc._id.toString())) {
+          updatedDocuments.push(doc);
+        }
+        console.log(LOG_PREFIX, 'updateDatabase: saved mandi batch', {
+          mandiId: mandiKey,
+          lines: entries.length,
+          inserted,
+          updated,
+          attempt,
+        });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (isVersionError(err) && attempt < MAX_SAVE_ATTEMPTS) {
+          console.warn(LOG_PREFIX, 'updateDatabase: VersionError — retrying', {
+            mandiId: mandiKey,
+            attempt,
+            message: err.message,
+          });
+          continue;
+        }
+        console.error(LOG_PREFIX, 'updateDatabase: failed to save mandi batch', {
+          mandiId: mandiKey,
+          attempt,
+          message: err.message,
+        });
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
   }
 
   return {
